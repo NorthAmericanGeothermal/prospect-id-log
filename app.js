@@ -1,15 +1,44 @@
-console.log("ID Log app.js version 20261119b");
+console.log("ID Log app.js version 20261215a");
 (() => {
   // ===== CONFIG =====
   const WORKER_BASE = "https://prospect-id-cloud.nagprospects.workers.dev";
-  const PASSWORD = "Prospects2011!!#";
-  const REMEMBER_KEY = "nageo_prospects_unlocked";
-  const REMEMBER_DAYS = 30;
+  const HUB_URL = "https://northamericangeothermal.github.io/nageo-hub/";
+  const APP_KEY = "prospect";
 
   // Supabase project — same as swift-api
   const SUPABASE_URL = "https://hpgwwegjsxyxovdattoc.supabase.co";
   const SUPABASE_KEY = "sb_publishable_D2PqYQoJjZ8koEM9NPvmeg_KB_Wa66H";
   const HCP_CREATE_FN = `${SUPABASE_URL}/functions/v1/hcp-create-customer`;
+
+  /* NAGeo sign-in storage: keeps the one shared login in the browser even when an extension or setting drops the usual storage. Tries browser storage first, checks the write really stuck, then falls back to a cookie, then to per-tab storage. */
+  var NAGEO_SESSION_KEY = 'nageo-sess';
+  var nageoStore = (function(){
+    var CK = 'nageo_s_', CHUNK = 900, mem = {};
+    function ckGet(k){ try { var out = '', i = 0, m; for (;;) { m = document.cookie.match(new RegExp('(?:^|; )' + CK + i + '=([^;]*)')); if (!m) break; out += decodeURIComponent(m[1]); i++; } return i ? out : null; } catch (e) { return null; } }
+    function ckDel(k){ try { for (var i = 0; i < 12; i++) document.cookie = CK + i + '=; path=/; max-age=0; SameSite=Lax; Secure'; } catch (e) {} }
+    function ckSet(k, v){ try { ckDel(k); var n = Math.ceil(v.length / CHUNK); if (n > 12) return false; for (var i = 0; i < n; i++) document.cookie = CK + i + '=' + encodeURIComponent(v.slice(i * CHUNK, (i + 1) * CHUNK)) + '; path=/; max-age=604800; SameSite=Lax; Secure'; return ckGet(k) === v; } catch (e) { return false; } }
+    function ssGet(k){ try { return sessionStorage.getItem(k); } catch (e) { return null; } }
+    function ssSet(k, v){ try { sessionStorage.setItem(k, v); return sessionStorage.getItem(k) === v; } catch (e) { return false; } }
+    return {
+      getItem: function(k){ var v = null; try { v = localStorage.getItem(k); } catch (e) {} return v || ckGet(k) || ssGet(k) || mem[k] || null; },
+      setItem: function(k, v){ var ok = false; try { localStorage.setItem(k, v); ok = localStorage.getItem(k) === v; } catch (e) {} if (ok) { ckDel(k); try { sessionStorage.removeItem(k); } catch (e2) {} delete mem[k]; return; } var c = ckSet(k, v); var s = ssSet(k, v); if (!c && !s) mem[k] = v; },
+      removeItem: function(k){ try { localStorage.removeItem(k); } catch (e) {} ckDel(k); try { sessionStorage.removeItem(k); } catch (e2) {} delete mem[k]; }
+    };
+  })();
+  var NAGEO_AUTH = { storage: nageoStore, storageKey: NAGEO_SESSION_KEY, persistSession: true, autoRefreshToken: true, detectSessionInUrl: false };
+  // If the hub just sent the person back and there is still no login, stop bouncing and say why.
+  function nageoLooped(){ return /[?&]nhb=1(&|$)/.test(location.search); }
+  function nageoWhy(){
+    var t = function(f){ try { return f() ? 'ok' : 'LOST'; } catch (e) { return 'blocked'; } };
+    var ls = t(function(){ localStorage.setItem('nt','1'); var r = localStorage.getItem('nt')==='1'; localStorage.removeItem('nt'); return r; });
+    var ss = t(function(){ sessionStorage.setItem('nt','1'); var r = sessionStorage.getItem('nt')==='1'; sessionStorage.removeItem('nt'); return r; });
+    var ck = t(function(){ document.cookie='nt=1; path=/; SameSite=Lax; Secure'; var r = /(?:^|; )nt=1/.test(document.cookie); document.cookie='nt=; path=/; max-age=0; Secure'; return r; });
+    return 'Signed in at the hub, but this page could not see the login. Browser storage: local=' + ls + ', tab=' + ss + ', cookie=' + ck + '. Try Ctrl+Shift+R, or turn off extensions for this site.';
+  }
+
+  const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY, { auth: NAGEO_AUTH });
+  let currentEmail = "";
+  function goHub() { location.replace(HUB_URL + "?next=" + encodeURIComponent(location.href)); }
 
   // ── Element getters (safe — elements may be in modals) ──
   const el = (id) => document.getElementById(id);
@@ -34,9 +63,7 @@ console.log("ID Log app.js version 20261119b");
 
   // ===== ELEMENTS =====
   const gateOverlay = document.getElementById("gateOverlay");
-  const gatePassword = document.getElementById("gatePassword");
   const gateBtn = document.getElementById("gateBtn");
-  const gateError = document.getElementById("gateError");
 
   const tabProspects = document.getElementById("tabProspects");
   const tabService = document.getElementById("tabService");
@@ -116,45 +143,40 @@ console.log("ID Log app.js version 20261119b");
     return new Blob([html], { type: "application/vnd.ms-excel" });
   }
 
-  // ===== 30-DAY DEVICE MEMORY =====
-  function saveRemember() {
-    const expires = Date.now() + REMEMBER_DAYS * 24 * 60 * 60 * 1000;
-    localStorage.setItem(REMEMBER_KEY, JSON.stringify({ expires }));
-  }
-
-  function checkRemember() {
-    try {
-      const raw = localStorage.getItem(REMEMBER_KEY);
-      if (!raw) return false;
-      const { expires } = JSON.parse(raw);
-      if (Date.now() < expires) return true;
-      localStorage.removeItem(REMEMBER_KEY); // expired — clear it
-      return false;
-    } catch (e) {
-      return false;
-    }
-  }
-
-  // ===== PASSWORD GATE =====
+  // ===== HUB SIGN-IN GATE =====
   function unlock() {
     unlocked = true;
-    saveRemember();
     gateOverlay.style.display = "none";
     setStatus("ok", "Unlocked");
     loadCurrentView();
   }
 
-  function tryUnlock() {
-    gateError.style.display = "none";
-    const val = gatePassword.value || "";
-    if (val === PASSWORD) unlock();
-    else gateError.style.display = "block";
+  function gateSay(msg) {
+    const m = document.getElementById("gateMsg");
+    if (m) m.textContent = msg;
+    gateOverlay.style.display = "flex";
   }
 
-  gateBtn.addEventListener("click", tryUnlock);
-  gatePassword.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") tryUnlock();
-  });
+  async function checkHubAccess() {
+    try {
+      const s = (await sb.auth.getSession()).data.session;
+      if (!s) { if (nageoLooped()) { gateSay(nageoWhy()); return; } goHub(); return; }
+      const p = (await sb.from("staff_profiles").select("full_name,is_admin,active").eq("user_id", s.user.id).maybeSingle()).data;
+      if (!p || !p.active) { gateSay("This account does not have access. Ask Michael."); return; }
+      if (!p.is_admin) {
+        const a = (await sb.from("staff_apps").select("app_key").eq("user_id", s.user.id).eq("app_key", APP_KEY).maybeSingle()).data;
+        if (!a) { gateSay("This account does not have access to the Prospect ID Log. Ask Michael."); return; }
+      }
+      currentEmail = s.user.email || "";
+      try { localStorage.setItem("nageo_user_name", p.full_name || ""); } catch (e) {}
+      unlock();
+    } catch (e) {
+      console.error(e);
+      gateSay("Could not check your sign-in. Reload, or go back to the hub.");
+    }
+  }
+
+  gateBtn.addEventListener("click", goHub);
 
   // ===== VIEW SWITCH =====
   function setActiveTab() {
@@ -668,10 +690,11 @@ console.log("ID Log app.js version 20261119b");
     if (bg) bg.style.display = "none";
   }
 
-  function delStep1() {
+  async function delStep1() {
     const pw = document.getElementById("del-pw").value;
     const err = document.getElementById("del-err");
-    if (pw !== PASSWORD) { err.textContent = "Incorrect password."; return; }
+    const chk = await sb.auth.signInWithPassword({ email: currentEmail, password: pw });
+    if (chk.error) { err.textContent = "Incorrect password."; return; }
     err.textContent = "";
     document.getElementById("del-step1").style.display = "none";
     document.getElementById("del-step2").style.display = "";
@@ -949,16 +972,12 @@ console.log("ID Log app.js version 20261119b");
     setActiveTab();
   } catch(e) { console.error("setActiveTab error:", e); }
 
-  // Auto-unlock if this device remembered the password within 30 days
+  // Sign in once at the hub; this page then checks the login and your access.
   try {
-    if (checkRemember()) {
-      unlock();
-    } else {
-      setStatus("warn", "Locked");
-    }
+    setStatus("warn", "Checking sign-in…");
+    checkHubAccess();
   } catch(e) {
     console.error("Init error:", e);
-    // Fallback — make sure gate is visible even if init crashes
     var go = document.getElementById("gateOverlay");
     if (go) go.style.display = "flex";
   }
